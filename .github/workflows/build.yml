@@ -27,7 +27,7 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install cython==0.29.36
-          pip install git+https://github.com
+          pip install git+https://github.com/kivy/buildozer.git
 
       - name: Build with Buildozer
         run: |
