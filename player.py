@@ -13,7 +13,7 @@ from kivy.app import App
 from servers import get_current_base_url
 from widgets import ChannelBlock, CommentsSection
 from recommendations import PlayerVideoCard
-from player_logic import load_video_meta_async
+from player_logic import load_video_meta_async, on_similar_scroll
 
 # Подключаем вынесенные файлы оверлеев
 from overlay import PlaybackOverlay
@@ -64,6 +64,22 @@ class PyTubePlayerScreen(Screen):
         self.fallback_data = {}
         self.active_tab = "similar"
         self.is_fullscreen = False
+        self.autoplay_enabled = True
+        self._autoplay_event = None
+
+        # Состояние бесконечного списка похожих видео (используется player_logic.py).
+        self._seen_similar_ids = set()
+        self._similar_loading = False
+        self._similar_exhausted = False
+        self._similar_generation = 0
+
+        # Watchdog буферизации и состояние отложенного возобновления.
+        self._last_video_pos = None
+        self._stall_ticks = 0
+        self._is_rebuffering = False
+        self._user_paused = False
+        self._closing = False
+        self._rebuffer_event = None
 
         self.root_scroll = ScrollView(do_scroll_x=False, do_scroll_y=True)
         
@@ -80,7 +96,12 @@ class PyTubePlayerScreen(Screen):
         
         self.video = Video(allow_stretch=True, keep_ratio=True, pos_hint={'x': 0, 'y': 0})
         self.video.color = (0, 0, 0, 1)
-        self.video.bind(texture=self._on_texture_ready)
+        self.video.bind(
+            texture=self._on_texture_ready,
+            state=self._on_video_state,
+            eos=self._on_video_eos,
+        )
+        self.video.volume = 1.0
         self.video_box.add_widget(self.video)
 
         self.spinner = LoadingSpinner()
@@ -111,8 +132,12 @@ class PyTubePlayerScreen(Screen):
         self.lbl_likes_count = self.btn_likes_ui
         self.controls_bar.add_widget(self.btn_likes_ui)
 
-        self.btn_dislike_ui = Button(text="[-]", font_size='12sp', size_hint_x=0.13, background_color=(0.2, 0.2, 0.2, 1))
-        self.controls_bar.add_widget(self.btn_dislike_ui)
+        self.btn_autoplay = Button(
+            text="Авто: ВКЛ", font_size='12sp', size_hint_x=0.22,
+            background_normal='', background_color=(0.12, 0.38, 0.78, 1),
+        )
+        self.btn_autoplay.bind(on_press=self.toggle_autoplay)
+        self.controls_bar.add_widget(self.btn_autoplay)
         self.container.add_widget(self.controls_bar)
 
         # 3. Информация
@@ -140,10 +165,143 @@ class PyTubePlayerScreen(Screen):
         self.similar_layout.bind(minimum_height=self.similar_layout.setter('height'))
         self.container.add_widget(self.similar_layout)
 
-        self.comments_section = CommentsSection()
+        self.comments_section = CommentsSection(scroll_view=self.root_scroll)
+        self.root_scroll.bind(scroll_y=self._on_root_scroll)
         self.video.bind(on_touch_down=self._on_video_touch)
         self.root_scroll.add_widget(self.container)
         self.add_widget(self.root_scroll)
+
+        # Проверяем зависание позиции каждые 350 мс.
+        self._watchdog_event = Clock.schedule_interval(
+            self._check_buffering_stall, 0.35
+        )
+
+    def toggle_autoplay(self, *_):
+        self.autoplay_enabled = not self.autoplay_enabled
+        self.btn_autoplay.text = "Авто: ВКЛ" if self.autoplay_enabled else "Авто: ВЫКЛ"
+        self.btn_autoplay.background_color = (
+            (0.12, 0.38, 0.78, 1) if self.autoplay_enabled else (0.32, 0.32, 0.32, 1)
+        )
+        if not self.autoplay_enabled:
+            self._cancel_autoplay()
+
+    def _cancel_autoplay(self):
+        if self._autoplay_event is not None:
+            self._autoplay_event.cancel()
+            self._autoplay_event = None
+
+    def _on_video_eos(self, instance, eos):
+        if not eos or not self.autoplay_enabled or self._closing or self.video_id is None:
+            return
+        self._cancel_autoplay()
+        if not self.similar_layout.children:
+            return
+        next_card = self.similar_layout.children[-1]
+        next_data = getattr(next_card, "video_data", None)
+        if not next_data:
+            return
+        self.lbl_title.text = "Следующее видео через 3 сек..."
+        expected_id = self.video_id
+
+        def start_next(dt):
+            self._autoplay_event = None
+            if self._closing or not self.autoplay_enabled or self.video_id != expected_id:
+                return
+            app = App.get_running_app()
+            if app is not None and hasattr(app, "on_video_selected"):
+                app.on_video_selected(next_data)
+
+        self._autoplay_event = Clock.schedule_once(start_next, 3.0)
+
+    def _on_root_scroll(self, scroll, value):
+        on_similar_scroll(self, value)
+
+    def _cancel_rebuffer(self, restore_volume=True, stop_spinner=True):
+        """Отменяет ожидающее автовозобновление и сбрасывает watchdog."""
+        if self._rebuffer_event is not None:
+            self._rebuffer_event.cancel()
+            self._rebuffer_event = None
+
+        self._is_rebuffering = False
+        self._stall_ticks = 0
+        self._last_video_pos = None
+
+        if restore_volume:
+            self.video.volume = 1.0
+        if stop_spinner:
+            self.spinner.stop()
+
+    def _on_video_state(self, instance, state):
+        """Синхронизирует watchdog с ручным управлением паузой/воспроизведением."""
+        if self._closing:
+            return
+
+        if state == "pause" and not self._is_rebuffering:
+            # Пауза установлена пользователем, а не watchdog.
+            self._user_paused = True
+            self._cancel_rebuffer(restore_volume=True, stop_spinner=True)
+        elif state == "play" and self._is_rebuffering:
+            # Пользователь вручную возобновил видео во время буферизации.
+            self._user_paused = False
+            self._cancel_rebuffer(restore_volume=True, stop_spinner=True)
+
+    def _check_buffering_stall(self, dt):
+        """Глушит зацикленный аудиобуфер, если позиция видео стоит два тика."""
+        if self._closing or self.video_id is None:
+            self._last_video_pos = None
+            self._stall_ticks = 0
+            return
+
+        if self.video.state != "play" or self.video.duration <= 0:
+            self._last_video_pos = None
+            self._stall_ticks = 0
+            return
+
+        if getattr(self.ui_overlay, "is_dragging", False):
+            # Не вмешиваемся, пока пользователь перетаскивает ползунок.
+            self._last_video_pos = self.video.position
+            self._stall_ticks = 0
+            return
+
+        pos = self.video.position
+        if self._last_video_pos is None:
+            self._last_video_pos = pos
+            self._stall_ticks = 0
+            return
+
+        if abs(pos - self._last_video_pos) < 0.02:
+            self._stall_ticks += 1
+        else:
+            self._stall_ticks = 0
+
+        self._last_video_pos = pos
+
+        if self._stall_ticks >= 2 and not self._is_rebuffering:
+            self._stall_ticks = 0
+            self._is_rebuffering = True
+            self._user_paused = False
+            self.video.volume = 0
+            self.video.state = "pause"
+            self.spinner.start()
+            self._rebuffer_event = Clock.schedule_once(
+                self._resume_after_rebuffer, 1.8
+            )
+
+    def _resume_after_rebuffer(self, dt):
+        self._rebuffer_event = None
+
+        # Не запускаем видео, если экран закрыт или пользователь выбрал паузу.
+        if (self._closing or self.video_id is None or self._user_paused
+                or not self._is_rebuffering):
+            self._cancel_rebuffer(restore_volume=True, stop_spinner=True)
+            return
+
+        self._is_rebuffering = False
+        self._last_video_pos = self.video.position
+        self._stall_ticks = 0
+        self.video.volume = 1.0
+        self.spinner.stop()
+        self.video.state = "play"
 
     def _update_bg(self, instance, value):
         handle_update_bg(self, instance, value)
@@ -171,7 +329,23 @@ class PyTubePlayerScreen(Screen):
         toggle_tab_logic(self)
 
     def play_video(self, url, video_id, fallback_data=None):
+        # Новое видео не должно наследовать таймер или mute предыдущего.
+        self._closing = False
+        self._user_paused = False
+        self._cancel_autoplay()
+        self._cancel_rebuffer(restore_volume=True, stop_spinner=False)
+        self.video.volume = 1.0
+
         if not url:
+            self._similar_generation += 1
+            self._seen_similar_ids = {str(video_id)} if video_id else set()
+            self._similar_loading = False
+            self._similar_exhausted = False
+            self._cancel_autoplay()
+            guard = getattr(self, "_similar_scroll_guard", None)
+            if guard is not None:
+                guard.reset(self.root_scroll)
+            self.root_scroll.scroll_y = 1.0
             self.video_id = video_id
             self.current_url = None
             self.video.state = 'stop'
@@ -205,6 +379,13 @@ class PyTubePlayerScreen(Screen):
             Clock.schedule_once(lambda dt: setattr(self.video, 'source', url) or setattr(self.video, 'state', 'play'), 0.1)
 
     def close_player(self, *args):
+        self._closing = True
+        self._cancel_autoplay()
+        self._similar_generation += 1
+        self._similar_loading = False
+        self._user_paused = True
+        self._cancel_rebuffer(restore_volume=True, stop_spinner=True)
+        self.video.volume = 1.0
         self.video.state = 'stop'
         self.video.source = ''
         self.video.color = (0, 0, 0, 1)
